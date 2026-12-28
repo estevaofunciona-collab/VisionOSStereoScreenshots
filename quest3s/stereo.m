@@ -37,6 +37,7 @@ static NSMutableDictionary<NSNumber*, NSMutableDictionary*>* gPerDrawable;
 static int gSnapshotsLeft = 3;
 static volatile int gSnapshotNow = 0;
 static int gLogged = 0;
+static int gC_view1 = 0;
 
 static void L(const char* fmt, ...) {
   if (!gLog) return;
@@ -97,6 +98,7 @@ static cp_view_t hook_get_view(cp_drawable_t d, size_t index) {
   cp_view_t left = cp_drawable_get_view(d, 0);
   if (!IsOurs(d)) return cp_drawable_get_view(d, index);
   if (index == 0) return left;
+  gC_view1++;
   NSMutableData* buf = Info(d)[@"view1"];
   unsigned char* right = buf.mutableBytes;
   memcpy(right, left, kViewCopySize);
@@ -126,6 +128,38 @@ static id<MTLTexture> hook_depth(cp_drawable_t d, size_t i) {
   return cp_drawable_get_depth_texture(d, i);
 }
 DYLD_INTERPOSE(hook_depth, cp_drawable_get_depth_texture);
+
+
+// --- v2: outras perguntas que o renderizador pode fazer sobre "quantas views" ---
+static int gC_topo, gC_target, gC_proj, gC_rrm;
+
+static uint64_t hook_topo_len(cp_texture_topology_t t) {
+  uint64_t r = cp_texture_topology_get_array_length(t);
+  if (gC_topo++ < 4) L("topology array_length real=%llu -> 2", (unsigned long long)r);
+  return r >= 1 ? 2 : r;
+}
+DYLD_INTERPOSE(hook_topo_len, cp_texture_topology_get_array_length);
+
+static size_t hook_target_views(cp_frame_t f, cp_drawable_target target) {
+  size_t r = cp_frame_get_drawable_target_view_count(f, target);
+  if (gC_target++ < 4) L("frame target(%u) view_count real=%zu -> 2", target, r);
+  return target == cp_drawable_target_built_in ? 2 : r;
+}
+DYLD_INTERPOSE(hook_target_views, cp_frame_get_drawable_target_view_count);
+
+static simd_float4x4 hook_proj(cp_drawable_t d, cp_axis_direction_convention conv, size_t index) {
+  if (gC_proj++ < 4) L("compute_projection view %zu", index);
+  if (IsOurs(d) && index == 1) index = 0;
+  return cp_drawable_compute_projection(d, conv, index);
+}
+DYLD_INTERPOSE(hook_proj, cp_drawable_compute_projection);
+
+static size_t hook_rrm_count(cp_drawable_t d) {
+  size_t r = cp_drawable_get_rasterization_rate_map_count(d);
+  if (gC_rrm++ < 4) L("rasterization_rate_map_count real=%zu", r);
+  return r;
+}
+DYLD_INTERPOSE(hook_rrm_count, cp_drawable_get_rasterization_rate_map_count);
 
 static void SavePNG(id<MTLTexture> t, NSString* path) {
   size_t w = t.width, h = t.height, bpr = w * 4;
@@ -205,7 +239,7 @@ __attribute__((constructor)) static void Start(void) {
       gSnapshotNow = 1;
       L("pedindo foto dos dois olhos");
     } else {
-      L("vivo");
+      L("vivo: pedidos da view 1=%d topo=%d target=%d proj=%d rrm=%d", gC_view1, gC_topo, gC_target, gC_proj, gC_rrm);
     }
   });
   dispatch_resume(timer);

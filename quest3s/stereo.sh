@@ -14,7 +14,7 @@ xcrun simctl spawn booted launchctl debug "user/$UID/com.apple.backboardd" \
   --environment DYLD_INSERT_LIBRARIES="$PWD/stereo.dylib"
 xcrun simctl spawn booted launchctl kill TERM "user/$UID/com.apple.backboardd"
 echo "Esperando 45s (vai tirar 3 fotos de cada olho)..."
-sleep 45
+sleep 50
 echo "== Log =="
 cat /tmp/visionquest_stereo.log 2>/dev/null | tee "$OUT/stereo.log" || echo "SEM LOG"
 for f in /tmp/visionquest_olho_*.png; do [ -f "$f" ] && sips -Z 1280 "$f" --out "$OUT/$(basename "$f" | sed 's/visionquest_//')" >/dev/null; done
