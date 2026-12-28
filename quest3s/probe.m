@@ -22,7 +22,7 @@ static FILE* gLog;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static int gCountQuery, gCountQueryArr, gCountPresent, gCountPresent4 = 0, gCountViewCount, gCountLayout,
     gCountPropViews;
-static const int kMax = 6;  // registra so as primeiras chamadas de cada funcao
+static const int kMax = 3;  // registra so as primeiras chamadas de cada funcao
 
 static void L(const char* fmt, ...) {
   if (!gLog) return;
@@ -54,17 +54,31 @@ static void DescribeDrawable(const char* who, cp_drawable_t d) {
       (unsigned long)z.height, (unsigned long)z.pixelFormat);
   }
   for (size_t v = 0; v < views; v++) {
+    L("    view[%zu]: pegando view...", v);
     cp_view_t view = cp_drawable_get_view(d, v);
+    L("    view[%zu]=%p bytes:", v, view);
+    if (view) {
+      const unsigned char* b = (const unsigned char*)view;
+      for (int row = 0; row < 0x140; row += 32) {
+        char line[200]; int n = snprintf(line, sizeof line, "      +%03x:", row);
+        for (int i = 0; i < 32; i++) n += snprintf(line + n, sizeof line - n, " %02x", b[row + i]);
+        L("%s", line);
+      }
+    }
     simd_float4x4 m = cp_view_get_transform(view);
+    L("    view[%zu] pos=(%.3f %.3f %.3f)", v, m.columns[3].x, m.columns[3].y, m.columns[3].z);
     simd_float4 tg = cp_view_get_tangents(view);
+    L("    view[%zu] tan=(%.3f %.3f %.3f %.3f)", v, tg.x, tg.y, tg.z, tg.w);
     cp_view_texture_map_t map = cp_view_get_view_texture_map(view);
-    MTLViewport vp = cp_view_texture_map_get_viewport(map);
-    L("    view[%zu] pos=(%.3f %.3f %.3f) tan=(%.3f %.3f %.3f %.3f) texIdx=%zu slice=%zu "
-      "viewport=(%.0f %.0f %.0f %.0f)",
-      v, m.columns[3].x, m.columns[3].y, m.columns[3].z, tg.x, tg.y, tg.z, tg.w,
-      cp_view_texture_map_get_texture_index(map), cp_view_texture_map_get_slice_index(map),
-      vp.originX, vp.originY, vp.width, vp.height);
+    L("    view[%zu] map=%p", v, map);
+    if (map) {
+      MTLViewport vp = cp_view_texture_map_get_viewport(map);
+      L("    view[%zu] texIdx=%zu slice=%zu viewport=(%.0f %.0f %.0f %.0f)", v,
+        cp_view_texture_map_get_texture_index(map), cp_view_texture_map_get_slice_index(map),
+        vp.originX, vp.originY, vp.width, vp.height);
+    }
   }
+  L("  fim do drawable");
 }
 
 static cp_drawable_t hook_query(cp_frame_t frame) {
@@ -117,7 +131,15 @@ static cp_layer_renderer_layout hook_layout(cp_layer_renderer_configuration_t c)
 }
 DYLD_INTERPOSE(hook_layout, cp_layer_renderer_configuration_get_layout);
 
+#include <signal.h>
+static void OnCrash(int sig) {
+  if (gLog) { fprintf(gLog, "!!! backboardd caiu com sinal %d\n", sig); fflush(gLog); }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
 __attribute__((constructor)) static void Start(void) {
+  signal(SIGSEGV, OnCrash); signal(SIGBUS, OnCrash); signal(SIGABRT, OnCrash); signal(SIGILL, OnCrash); signal(SIGTRAP, OnCrash);
   const char* path = getenv("VQ_PROBE_LOG");
   if (!path) path = "/tmp/visionquest_probe.log";
   gLog = fopen(path, "a");
