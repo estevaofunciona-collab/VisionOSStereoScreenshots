@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <execinfo.h>
 
 #define DYLD_INTERPOSE(_replacement, _replacee)                                           \
   __attribute__((used)) static struct {                                                   \
@@ -161,6 +162,49 @@ static size_t hook_rrm_count(cp_drawable_t d) {
 }
 DYLD_INTERPOSE(hook_rrm_count, cp_drawable_get_rasterization_rate_map_count);
 
+
+// --- v3: os calculos de "frustum" travavam quando diziamos 2 views ---
+static int gC_frust;
+static simd_float4 Wider(simd_float4 t) { return t + simd_make_float4(0.15f, 0.15f, 0.15f, 0.15f); }
+
+static simd_float4x4 hook_mono_t(cp_frame_t f, cp_drawable_target tg, cp_axis_direction_convention c,
+                                 size_t view, simd_float4 inc, simd_float2 depth) {
+  if (gC_frust++ < 6) L("monocular_frustum target=%u view=%zu", tg, view);
+  if (tg == cp_drawable_target_built_in && view >= 1) {
+    view = 0;
+    inc = Wider(inc);
+  }
+  return cp_frame_monocular_frustum_matrix_for_drawable_target(f, tg, c, view, inc, depth);
+}
+DYLD_INTERPOSE(hook_mono_t, cp_frame_monocular_frustum_matrix_for_drawable_target);
+
+static simd_float4x4 hook_bino_t(cp_frame_t f, cp_drawable_target tg, cp_axis_direction_convention c,
+                                 simd_float4 inc, simd_float2 depth) {
+  if (gC_frust++ < 6) L("binocular_frustum target=%u -> usando monocular do olho 0", tg);
+  if (tg == cp_drawable_target_built_in)
+    return cp_frame_monocular_frustum_matrix_for_drawable_target(f, tg, c, 0, Wider(inc), depth);
+  return cp_frame_binocular_frustum_matrix_for_drawable_target(f, tg, c, inc, depth);
+}
+DYLD_INTERPOSE(hook_bino_t, cp_frame_binocular_frustum_matrix_for_drawable_target);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static simd_float4x4 hook_mono(cp_frame_t f, cp_axis_direction_convention c, size_t view,
+                               simd_float4 inc, simd_float2 depth) {
+  if (gC_frust++ < 6) L("monocular_frustum (antigo) view=%zu", view);
+  if (view >= 1) { view = 0; inc = Wider(inc); }
+  return cp_frame_monocular_frustum_matrix(f, c, view, inc, depth);
+}
+DYLD_INTERPOSE(hook_mono, cp_frame_monocular_frustum_matrix);
+
+static simd_float4x4 hook_bino(cp_frame_t f, cp_axis_direction_convention c, simd_float4 inc,
+                               simd_float2 depth) {
+  if (gC_frust++ < 6) L("binocular_frustum (antigo) -> monocular do olho 0");
+  return cp_frame_monocular_frustum_matrix(f, c, 0, Wider(inc), depth);
+}
+DYLD_INTERPOSE(hook_bino, cp_frame_binocular_frustum_matrix);
+#pragma clang diagnostic pop
+
 static void SavePNG(id<MTLTexture> t, NSString* path) {
   size_t w = t.width, h = t.height, bpr = w * 4;
   NSMutableData* px = [NSMutableData dataWithLength:bpr * h];
@@ -217,7 +261,14 @@ static void hook_present(cp_drawable_t d, id<MTLCommandBuffer> cb) {
 DYLD_INTERPOSE(hook_present, cp_drawable_encode_present);
 
 static void OnCrash(int sig) {
-  if (gLog) { fprintf(gLog, "!!! backboardd caiu com sinal %d\n", sig); fflush(gLog); }
+  if (gLog) {
+    fprintf(gLog, "!!! backboardd caiu com sinal %d. Pilha:\n", sig);
+    fflush(gLog);
+    void* frames[40];
+    int n = backtrace(frames, 40);
+    backtrace_symbols_fd(frames, n, fileno(gLog));
+    fflush(gLog);
+  }
   signal(sig, SIG_DFL);
   raise(sig);
 }
