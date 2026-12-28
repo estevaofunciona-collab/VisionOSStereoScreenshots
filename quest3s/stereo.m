@@ -1,0 +1,212 @@
+// Passo 3: teste de 3D. Faz o simulador do visionOS 27 desenhar DUAS views
+// (olho esquerdo e direito) e salva uma foto de cada olho em /tmp.
+// Ainda nao manda nada para o Quest: so confirma que o 3D funciona.
+@import CompositorServices;
+@import Metal;
+@import Foundation;
+@import ImageIO;
+@import CoreGraphics;
+@import UniformTypeIdentifiers;
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define DYLD_INTERPOSE(_replacement, _replacee)                                           \
+  __attribute__((used)) static struct {                                                   \
+    const void* replacement;                                                              \
+    const void* replacee;                                                                 \
+  } _interpose_##_replacee __attribute__((section("__DATA,__interpose,interposing"))) = { \
+      (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee}
+
+// Layout da cp_view descoberto pela sonda no visionOS 27.3:
+//   +0x00 transform (simd_float4x4)   +0x40 tangents (simd_float4)
+//   +0x60 texture_index (size_t)      +0x68 slice_index (size_t)
+//   +0x70 viewport (MTLViewport, 6 doubles)
+static const size_t kViewCopySize = 0x140;
+static const size_t kOffTransform = 0x00;
+static const size_t kOffSlice = 0x68;
+static const float kIPD = 0.063f;  // distancia entre os olhos (m)
+
+static FILE* gLog;
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice> gDevice;
+static NSMutableDictionary<NSNumber*, NSMutableDictionary*>* gPerDrawable;
+static int gSnapshotsLeft = 3;
+static volatile int gSnapshotNow = 0;
+static int gLogged = 0;
+
+static void L(const char* fmt, ...) {
+  if (!gLog) return;
+  pthread_mutex_lock(&gLock);
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(gLog, fmt, ap);
+  va_end(ap);
+  fputc('\n', gLog);
+  fflush(gLog);
+  pthread_mutex_unlock(&gLock);
+}
+
+static bool IsOurs(cp_drawable_t d) {
+  if (cp_drawable_get_target(d) != 0) return false;
+  id<MTLTexture> c = cp_drawable_get_color_texture(d, 0);  // original (nao interceptado aqui)
+  return c.textureType == MTLTextureType2DArray;
+}
+
+static id<MTLTexture> MakeArray(id<MTLTexture> like) {
+  MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
+  desc.textureType = MTLTextureType2DArray;
+  desc.pixelFormat = like.pixelFormat;
+  desc.width = like.width;
+  desc.height = like.height;
+  desc.arrayLength = 2;
+  desc.usage = like.usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  desc.storageMode = like.storageMode;
+  return [gDevice newTextureWithDescriptor:desc];
+}
+
+static NSMutableDictionary* Info(cp_drawable_t d) {
+  NSNumber* key = @((uintptr_t)d);
+  pthread_mutex_lock(&gLock);
+  NSMutableDictionary* info = gPerDrawable[key];
+  pthread_mutex_unlock(&gLock);
+  if (info) return info;
+  info = [NSMutableDictionary new];
+  info[@"color"] = MakeArray(cp_drawable_get_color_texture(d, 0));
+  info[@"depth"] = MakeArray(cp_drawable_get_depth_texture(d, 0));
+  info[@"view1"] = [NSMutableData dataWithLength:kViewCopySize];
+  pthread_mutex_lock(&gLock);
+  gPerDrawable[key] = info;
+  pthread_mutex_unlock(&gLock);
+  L("novo drawable %p: texturas de 2 camadas criadas", d);
+  return info;
+}
+
+static size_t hook_prop_views(cp_layer_renderer_properties_t p) { return 2; }
+DYLD_INTERPOSE(hook_prop_views, cp_layer_renderer_properties_get_view_count);
+
+static size_t hook_view_count(cp_drawable_t d) {
+  return IsOurs(d) ? 2 : cp_drawable_get_view_count(d);
+}
+DYLD_INTERPOSE(hook_view_count, cp_drawable_get_view_count);
+
+static cp_view_t hook_get_view(cp_drawable_t d, size_t index) {
+  cp_view_t left = cp_drawable_get_view(d, 0);
+  if (!IsOurs(d)) return cp_drawable_get_view(d, index);
+  if (index == 0) return left;
+  NSMutableData* buf = Info(d)[@"view1"];
+  unsigned char* right = buf.mutableBytes;
+  memcpy(right, left, kViewCopySize);
+  simd_float4x4 m;
+  memcpy(&m, right + kOffTransform, sizeof m);
+  // olho direito: desloca no eixo X do proprio olho
+  m.columns[3] += m.columns[0] * kIPD;
+  memcpy(right + kOffTransform, &m, sizeof m);
+  size_t slice = 1;
+  memcpy(right + kOffSlice, &slice, sizeof slice);
+  if (gLogged < 2) {
+    gLogged++;
+    L("view direita montada (pos x %.3f)", m.columns[3].x);
+  }
+  return (cp_view_t)right;
+}
+DYLD_INTERPOSE(hook_get_view, cp_drawable_get_view);
+
+static id<MTLTexture> hook_color(cp_drawable_t d, size_t i) {
+  if (IsOurs(d) && i == 0) return Info(d)[@"color"];
+  return cp_drawable_get_color_texture(d, i);
+}
+DYLD_INTERPOSE(hook_color, cp_drawable_get_color_texture);
+
+static id<MTLTexture> hook_depth(cp_drawable_t d, size_t i) {
+  if (IsOurs(d) && i == 0) return Info(d)[@"depth"];
+  return cp_drawable_get_depth_texture(d, i);
+}
+DYLD_INTERPOSE(hook_depth, cp_drawable_get_depth_texture);
+
+static void SavePNG(id<MTLTexture> t, NSString* path) {
+  size_t w = t.width, h = t.height, bpr = w * 4;
+  NSMutableData* px = [NSMutableData dataWithLength:bpr * h];
+  [t getBytes:px.mutableBytes bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx = CGBitmapContextCreate(px.mutableBytes, w, h, 8, bpr, cs,
+                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+  CGImageRef img = CGBitmapContextCreateImage(ctx);
+  CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+      (__bridge CFURLRef)[NSURL fileURLWithPath:path], (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+  CGImageDestinationAddImage(dst, img, NULL);
+  bool ok = CGImageDestinationFinalize(dst);
+  CFRelease(dst); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
+  L("foto salva %s (%s)", path.UTF8String, ok ? "ok" : "FALHOU");
+}
+
+static void hook_present(cp_drawable_t d, id<MTLCommandBuffer> cb) {
+  if (!IsOurs(d)) return cp_drawable_encode_present(d, cb);
+  NSMutableDictionary* info = Info(d);
+  id<MTLTexture> ours = info[@"color"];
+  id<MTLTexture> real = cp_drawable_get_color_texture(d, 0);
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  // a janela do simulador continua mostrando o olho esquerdo
+  [blit copyFromTexture:ours sourceSlice:0 sourceLevel:0 toTexture:real destinationSlice:0
+       destinationLevel:0 sliceCount:1 levelCount:1];
+  id<MTLTexture> shotL = nil, shotR = nil;
+  if (gSnapshotNow) {
+    gSnapshotNow = 0;
+    MTLTextureDescriptor* sd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ours.pixelFormat
+                                                           width:ours.width
+                                                          height:ours.height
+                                                       mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared;
+    shotL = [gDevice newTextureWithDescriptor:sd];
+    shotR = [gDevice newTextureWithDescriptor:sd];
+    [blit copyFromTexture:ours sourceSlice:0 sourceLevel:0 toTexture:shotL destinationSlice:0
+         destinationLevel:0 sliceCount:1 levelCount:1];
+    [blit copyFromTexture:ours sourceSlice:1 sourceLevel:0 toTexture:shotR destinationSlice:0
+         destinationLevel:0 sliceCount:1 levelCount:1];
+  }
+  [blit endEncoding];
+  if (shotL) {
+    int n = 3 - gSnapshotsLeft;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+      dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        SavePNG(shotL, [NSString stringWithFormat:@"/tmp/visionquest_olho_esq_%d.png", n]);
+        SavePNG(shotR, [NSString stringWithFormat:@"/tmp/visionquest_olho_dir_%d.png", n]);
+      });
+    }];
+  }
+  cp_drawable_encode_present(d, cb);
+}
+DYLD_INTERPOSE(hook_present, cp_drawable_encode_present);
+
+static void OnCrash(int sig) {
+  if (gLog) { fprintf(gLog, "!!! backboardd caiu com sinal %d\n", sig); fflush(gLog); }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+__attribute__((constructor)) static void Start(void) {
+  signal(SIGSEGV, OnCrash); signal(SIGBUS, OnCrash); signal(SIGABRT, OnCrash);
+  signal(SIGILL, OnCrash); signal(SIGTRAP, OnCrash);
+  gLog = fopen("/tmp/visionquest_stereo.log", "a");
+  gDevice = MTLCreateSystemDefaultDevice();
+  gPerDrawable = [NSMutableDictionary new];
+  L("=== teste 3D carregado em %s (pid %d) ===", getprogname(), getpid());
+  static dispatch_source_t timer;
+  timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(0, 0));
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC),
+                            8 * NSEC_PER_SEC, NSEC_PER_SEC);
+  dispatch_source_set_event_handler(timer, ^{
+    if (gSnapshotsLeft > 0) {
+      gSnapshotsLeft--;
+      gSnapshotNow = 1;
+      L("pedindo foto dos dois olhos");
+    } else {
+      L("vivo");
+    }
+  });
+  dispatch_resume(timer);
+}
