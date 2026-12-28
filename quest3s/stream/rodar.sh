@@ -22,6 +22,8 @@ echo "== 2/5 Servidor do ALVR $ALVR_TAG (a primeira vez demora uns 5-10 min) =="
 if [ ! -d alvr ]; then
   git clone --depth 1 --branch "$ALVR_TAG" https://github.com/alvr-org/ALVR alvr
 fi
+# o ALVR precisa dos headers do OpenVR (submodulo)
+(cd alvr && git -c advice.detachedHead=false submodule update --init --depth 1 openvr)
 (cd alvr && cargo build -p alvr_server_core 2>&1 | tail -25)
 LIB="$HERE/alvr/target/debug/libalvr_server_core.dylib"
 [ -f "$LIB" ] || { echo "ERRO: nao gerou $LIB"; exit 1; }
