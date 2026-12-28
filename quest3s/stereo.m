@@ -30,6 +30,7 @@ static const size_t kViewCopySize = 0x140;
 static const size_t kOffTransform = 0x00;
 static const size_t kOffTexIndex = 0x60;
 static const size_t kOffSlice = 0x68;
+static const size_t kOffViewport = 0x70;
 static const float kIPD = 0.063f;  // distancia entre os olhos (m)
 
 static FILE* gLog;
@@ -63,7 +64,7 @@ static id<MTLTexture> MakeArray(id<MTLTexture> like) {
   MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
   desc.textureType = MTLTextureType2DArray;
   desc.pixelFormat = like.pixelFormat;
-  desc.width = like.width;
+  desc.width = like.width * 2;  // lado a lado: esquerdo | direito
   desc.height = like.height;
   desc.arrayLength = like.arrayLength;
   desc.usage = like.usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -84,7 +85,7 @@ static NSMutableDictionary* Info(cp_drawable_t d) {
   pthread_mutex_lock(&gLock);
   gPerDrawable[key] = info;
   pthread_mutex_unlock(&gLock);
-  L("novo drawable %p: texturas de 2 camadas criadas", d);
+  L("novo drawable %p: textura lado a lado criada", d);
   return info;
 }
 
@@ -109,10 +110,13 @@ static cp_view_t hook_get_view(cp_drawable_t d, size_t index) {
   // olho direito: desloca no eixo X do proprio olho
   m.columns[3] += m.columns[0] * kIPD;
   memcpy(right + kOffTransform, &m, sizeof m);
-  // modo "dedicated": olho direito vai numa textura separada (indice 1, camada 0)
-  size_t texIndex = 1, slice = 0;
+  // modo lado a lado: mesma textura (dupla largura), viewport deslocado
+  size_t texIndex = 0, slice = 0;
   memcpy(right + kOffTexIndex, &texIndex, sizeof texIndex);
   memcpy(right + kOffSlice, &slice, sizeof slice);
+  double vpW;
+  memcpy(&vpW, right + kOffViewport + 16, sizeof vpW);  // viewport.width
+  memcpy(right + kOffViewport, &vpW, sizeof vpW);         // viewport.originX = width
   if (gLogged < 2) {
     gLogged++;
     L("view direita montada (pos x %.3f)", m.columns[3].x);
@@ -122,15 +126,13 @@ static cp_view_t hook_get_view(cp_drawable_t d, size_t index) {
 DYLD_INTERPOSE(hook_get_view, cp_drawable_get_view);
 
 static id<MTLTexture> hook_color(cp_drawable_t d, size_t i) {
-  if (IsOurs(d) && i == 1) return Info(d)[@"color"];
-  if (IsOurs(d)) return cp_drawable_get_color_texture(d, 0);
+  if (IsOurs(d) && i == 0) return Info(d)[@"color"];
   return cp_drawable_get_color_texture(d, i);
 }
 DYLD_INTERPOSE(hook_color, cp_drawable_get_color_texture);
 
 static id<MTLTexture> hook_depth(cp_drawable_t d, size_t i) {
-  if (IsOurs(d) && i == 1) return Info(d)[@"depth"];
-  if (IsOurs(d)) return cp_drawable_get_depth_texture(d, 0);
+  if (IsOurs(d) && i == 0) return Info(d)[@"depth"];
   return cp_drawable_get_depth_texture(d, i);
 }
 DYLD_INTERPOSE(hook_depth, cp_drawable_get_depth_texture);
@@ -211,32 +213,7 @@ DYLD_INTERPOSE(hook_bino, cp_frame_binocular_frustum_matrix);
 #pragma clang diagnostic pop
 
 
-static int gC_texcount, gC_layout, gC_topocount;
-static size_t hook_tex_count(cp_drawable_t d) {
-  size_t r = cp_drawable_get_texture_count(d);
-  if (gC_texcount++ < 3) L("texture_count real=%zu -> 2", r);
-  return IsOurs(d) ? 2 : r;
-}
-DYLD_INTERPOSE(hook_tex_count, cp_drawable_get_texture_count);
 
-static cp_layer_renderer_layout hook_layout(cp_layer_renderer_configuration_t c) {
-  cp_layer_renderer_layout r = cp_layer_renderer_configuration_get_layout(c);
-  if (gC_layout++ < 3) L("layout real=%d -> dedicated(0)", (int)r);
-  return cp_layer_renderer_layout_dedicated;
-}
-DYLD_INTERPOSE(hook_layout, cp_layer_renderer_configuration_get_layout);
-
-static size_t hook_topo_count(cp_layer_renderer_properties_t p) {
-  size_t r = cp_layer_renderer_properties_get_texture_topology_count(p);
-  if (gC_topocount++ < 3) L("texture_topology_count real=%zu -> 2", r);
-  return 2;
-}
-DYLD_INTERPOSE(hook_topo_count, cp_layer_renderer_properties_get_texture_topology_count);
-
-static cp_texture_topology_t hook_topo(cp_layer_renderer_properties_t p, size_t i) {
-  return cp_layer_renderer_properties_get_texture_topology(p, 0);
-}
-DYLD_INTERPOSE(hook_topo, cp_layer_renderer_properties_get_texture_topology);
 
 static void SavePNG(id<MTLTexture> t, NSString* path) {
   size_t w = t.width, h = t.height, bpr = w * 4;
@@ -255,30 +232,42 @@ static void SavePNG(id<MTLTexture> t, NSString* path) {
 }
 
 static void hook_present(cp_drawable_t d, id<MTLCommandBuffer> cb) {
-  if (!IsOurs(d) || !gSnapshotNow) return cp_drawable_encode_present(d, cb);
-  gSnapshotNow = 0;
-  id<MTLTexture> left = cp_drawable_get_color_texture(d, 0);
-  id<MTLTexture> right = Info(d)[@"color"];
-  MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:left.pixelFormat
-                                                                                width:left.width
-                                                                               height:left.height
-                                                                            mipmapped:NO];
-  sd.storageMode = MTLStorageModeShared;
-  id<MTLTexture> shotL = [gDevice newTextureWithDescriptor:sd];
-  id<MTLTexture> shotR = [gDevice newTextureWithDescriptor:sd];
+  if (!IsOurs(d)) return cp_drawable_encode_present(d, cb);
+  id<MTLTexture> wide = Info(d)[@"color"];
+  id<MTLTexture> real = cp_drawable_get_color_texture(d, 0);
+  NSUInteger w = real.width, h = real.height;
   id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-  [blit copyFromTexture:left sourceSlice:0 sourceLevel:0 toTexture:shotL destinationSlice:0
-       destinationLevel:0 sliceCount:1 levelCount:1];
-  [blit copyFromTexture:right sourceSlice:0 sourceLevel:0 toTexture:shotR destinationSlice:0
-       destinationLevel:0 sliceCount:1 levelCount:1];
+  // a janela do simulador mostra o olho esquerdo (metade esquerda)
+  [blit copyFromTexture:wide sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(w, h, 1) toTexture:real destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+  id<MTLTexture> shotL = nil, shotR = nil;
+  if (gSnapshotNow) {
+    gSnapshotNow = 0;
+    MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:real.pixelFormat
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared;
+    shotL = [gDevice newTextureWithDescriptor:sd];
+    shotR = [gDevice newTextureWithDescriptor:sd];
+    [blit copyFromTexture:wide sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1) toTexture:shotL destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:wide sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(w, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1) toTexture:shotR destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+  }
   [blit endEncoding];
-  int n = 3 - gSnapshotsLeft;
-  [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-      SavePNG(shotL, [NSString stringWithFormat:@"/tmp/visionquest_olho_esq_%d.png", n]);
-      SavePNG(shotR, [NSString stringWithFormat:@"/tmp/visionquest_olho_dir_%d.png", n]);
-    });
-  }];
+  if (shotL) {
+    int n = 3 - gSnapshotsLeft;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+      dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        SavePNG(shotL, [NSString stringWithFormat:@"/tmp/visionquest_olho_esq_%d.png", n]);
+        SavePNG(shotR, [NSString stringWithFormat:@"/tmp/visionquest_olho_dir_%d.png", n]);
+      });
+    }];
+  }
   cp_drawable_encode_present(d, cb);
 }
 DYLD_INTERPOSE(hook_present, cp_drawable_encode_present);
