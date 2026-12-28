@@ -20,7 +20,7 @@
 
 static FILE* gLog;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
-static int gCountQuery, gCountQueryArr, gCountPresent, gCountPresent4, gCountViewCount, gCountLayout,
+static int gCountQuery, gCountQueryArr, gCountPresent, gCountPresent4 = 0, gCountViewCount, gCountLayout,
     gCountPropViews;
 static const int kMax = 6;  // registra so as primeiras chamadas de cada funcao
 
@@ -94,11 +94,7 @@ static void hook_present(cp_drawable_t d, id<MTLCommandBuffer> cb) {
 }
 DYLD_INTERPOSE(hook_present, cp_drawable_encode_present);
 
-static void hook_present4(cp_drawable_t d) {
-  if (gCountPresent4++ < kMax) L("cp_drawable_mtl4_encode_present #%d drawable=%p", gCountPresent4, d);
-  cp_drawable_mtl4_encode_present(d);
-}
-DYLD_INTERPOSE(hook_present4, cp_drawable_mtl4_encode_present);
+// cp_drawable_mtl4_encode_present fica escondido atras de um #if no SDK; nao vigiamos.
 
 static size_t hook_view_count(cp_drawable_t d) {
   size_t r = cp_drawable_get_view_count(d);
@@ -138,4 +134,5 @@ __attribute__((constructor)) static void Start(void) {
   dispatch_resume(t);
   static dispatch_source_t keep;
   keep = t;
+  (void)keep;
 }
