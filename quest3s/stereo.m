@@ -1,4 +1,7 @@
-// Passo 3 (v6): 3D por quadros alternados. O renderizador do visionOS 27
+// Passo 3 (v7): 3D por quadros alternados, separado por camada.
+// O backboardd tem varias camadas (ambiente/sala, interface...), cada uma com
+// seu proprio layer renderer; cada camada alterna os olhos sozinha.
+// O renderizador do visionOS 27
 // so desenha numa textura, entao em vez de pedir 2 views ao mesmo tempo
 // fazemos: quadro par = olho esquerdo, quadro impar = olho direito.
 // Cada quadro e guardado numa textura propria (esquerda/direita) e a janela
@@ -32,11 +35,12 @@ static FILE* gLog;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static id<MTLDevice> gDevice;
 static NSMutableDictionary<NSNumber*, NSMutableDictionary*>* gPerDrawable;
-static int gNextEye = 0;  // 0 = esquerdo, 1 = direito
-static id<MTLTexture> gEyeTex[2];  // ultimo quadro de cada olho
+static NSMutableDictionary<NSNumber*, NSMutableDictionary*>* gLayers;  // por layer renderer
+static NSMutableDictionary<NSNumber*, NSNumber*>* gFrameLayer;           // frame -> layer
+static NSMutableDictionary<NSNumber*, NSNumber*>* gDrawableLayer;        // drawable -> layer
 static int gSnapshotsLeft = 3;
 static volatile int gSnapshotNow = 0;
-static long gFrames[2];
+
 
 static void L(const char* fmt, ...) {
   if (!gLog) return;
@@ -65,11 +69,58 @@ static NSMutableDictionary* Info(cp_drawable_t d) {
   return info;
 }
 
+
+static NSMutableDictionary* LayerOf(cp_drawable_t d) {
+  pthread_mutex_lock(&gLock);
+  NSNumber* lk = gDrawableLayer[@((uintptr_t)d)];
+  if (!lk) lk = @0;
+  NSMutableDictionary* layer = gLayers[lk];
+  if (!layer) {
+    layer = [NSMutableDictionary new];
+    layer[@"index"] = @(gLayers.count);
+    layer[@"nextEye"] = @0;
+    layer[@"frames"] = @0;
+    gLayers[lk] = layer;
+    pthread_mutex_unlock(&gLock);
+    L("camada nova #%@ (layer %p)", layer[@"index"], (void*)lk.unsignedLongValue);
+    return layer;
+  }
+  pthread_mutex_unlock(&gLock);
+  return layer;
+}
+
+static cp_frame_t hook_next_frame(cp_layer_renderer_t lr) {
+  cp_frame_t f = cp_layer_renderer_query_next_frame(lr);
+  if (f) {
+    pthread_mutex_lock(&gLock);
+    gFrameLayer[@((uintptr_t)f)] = @((uintptr_t)lr);
+    pthread_mutex_unlock(&gLock);
+  }
+  return f;
+}
+DYLD_INTERPOSE(hook_next_frame, cp_layer_renderer_query_next_frame);
+
+static cp_drawable_array_t hook_query_arr(cp_frame_t f) {
+  cp_drawable_array_t arr = cp_frame_query_drawables(f);
+  if (arr) {
+    pthread_mutex_lock(&gLock);
+    NSNumber* lr = gFrameLayer[@((uintptr_t)f)];
+    if (lr) {
+      size_t n = cp_drawable_array_get_count(arr);
+      for (size_t i = 0; i < n; i++)
+        gDrawableLayer[@((uintptr_t)cp_drawable_array_get_drawable(arr, i))] = lr;
+    }
+    pthread_mutex_unlock(&gLock);
+  }
+  return arr;
+}
+DYLD_INTERPOSE(hook_query_arr, cp_frame_query_drawables);
+
 static int EyeFor(cp_drawable_t d) {
   NSMutableDictionary* info = Info(d);
   NSNumber* eye = info[@"eye"];
   if (!eye) {
-    eye = @(gNextEye);
+    eye = LayerOf(d)[@"nextEye"];
     info[@"eye"] = eye;
   }
   return eye.intValue;
@@ -89,17 +140,20 @@ static cp_view_t hook_get_view(cp_drawable_t d, size_t index) {
 }
 DYLD_INTERPOSE(hook_get_view, cp_drawable_get_view);
 
-static id<MTLTexture> EyeTexture(int eye, id<MTLTexture> like) {
-  if (!gEyeTex[eye] || gEyeTex[eye].width != like.width || gEyeTex[eye].height != like.height) {
+static id<MTLTexture> EyeTexture(NSMutableDictionary* layer, int eye, id<MTLTexture> like) {
+  NSString* key = eye ? @"texR" : @"texL";
+  id<MTLTexture> t = layer[key];
+  if (!t || t.width != like.width || t.height != like.height) {
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like.pixelFormat
                                                                                  width:like.width
                                                                                 height:like.height
                                                                              mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead;
-    gEyeTex[eye] = [gDevice newTextureWithDescriptor:d];
+    t = [gDevice newTextureWithDescriptor:d];
+    layer[key] = t;
   }
-  return gEyeTex[eye];
+  return t;
 }
 
 static void SavePNG(id<MTLTexture> t, NSString* path) {
@@ -132,34 +186,36 @@ static id<MTLTexture> SharedCopy(id<MTLBlitCommandEncoder> blit, id<MTLTexture> 
 
 static void hook_present(cp_drawable_t d, id<MTLCommandBuffer> cb) {
   if (!IsOurs(d)) return cp_drawable_encode_present(d, cb);
+  NSMutableDictionary* layer = LayerOf(d);
   int eye = EyeFor(d);
   [Info(d) removeObjectForKey:@"eye"];
-  gNextEye = 1 - eye;
-  gFrames[eye]++;
+  layer[@"nextEye"] = @(1 - eye);
+  layer[@"frames"] = @([layer[@"frames"] longValue] + 1);
   id<MTLTexture> real = cp_drawable_get_color_texture(d, 0);
-  id<MTLTexture> store = EyeTexture(eye, real);
+  id<MTLTexture> store = EyeTexture(layer, eye, real);
+  id<MTLTexture> left = layer[@"texL"];
   id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-  // guarda o quadro deste olho
   [blit copyFromTexture:real sourceSlice:0 sourceLevel:0 toTexture:store destinationSlice:0
        destinationLevel:0 sliceCount:1 levelCount:1];
-  // janela do simulador: sempre o olho esquerdo (evita tremer)
-  if (eye == 1 && gEyeTex[0]) {
-    [blit copyFromTexture:gEyeTex[0] sourceSlice:0 sourceLevel:0 toTexture:real destinationSlice:0
+  if (eye == 1 && left) {  // janela do simulador: sempre o olho esquerdo
+    [blit copyFromTexture:left sourceSlice:0 sourceLevel:0 toTexture:real destinationSlice:0
          destinationLevel:0 sliceCount:1 levelCount:1];
   }
   id<MTLTexture> shotL = nil, shotR = nil;
-  if (eye == 1 && gSnapshotNow && gEyeTex[0]) {
-    gSnapshotNow = 0;
-    shotL = SharedCopy(blit, gEyeTex[0]);
+  NSString* shotKey = [NSString stringWithFormat:@"shot%d", 3 - gSnapshotsLeft];
+  if (eye == 1 && left && gSnapshotNow && !layer[shotKey]) {
+    layer[shotKey] = @YES;
+    shotL = SharedCopy(blit, left);
     shotR = SharedCopy(blit, store);
   }
   [blit endEncoding];
   if (shotL) {
     int n = 3 - gSnapshotsLeft;
+    int idx = [layer[@"index"] intValue];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
       dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        SavePNG(shotL, [NSString stringWithFormat:@"/tmp/visionquest_olho_esq_%d.png", n]);
-        SavePNG(shotR, [NSString stringWithFormat:@"/tmp/visionquest_olho_dir_%d.png", n]);
+        SavePNG(shotL, [NSString stringWithFormat:@"/tmp/visionquest_olho_esq_%d_camada%d.png", n, idx]);
+        SavePNG(shotR, [NSString stringWithFormat:@"/tmp/visionquest_olho_dir_%d_camada%d.png", n, idx]);
       });
     }];
   }
@@ -186,16 +242,20 @@ __attribute__((constructor)) static void Start(void) {
   gLog = fopen("/tmp/visionquest_stereo.log", "a");
   gDevice = MTLCreateSystemDefaultDevice();
   gPerDrawable = [NSMutableDictionary new];
-  L("=== teste 3D v6 (quadros alternados) em %s (pid %d) ===", getprogname(), getpid());
+  gLayers = [NSMutableDictionary new];
+  gFrameLayer = [NSMutableDictionary new];
+  gDrawableLayer = [NSMutableDictionary new];
+  L("=== teste 3D v7 (quadros alternados por camada) em %s (pid %d) ===", getprogname(), getpid());
   static dispatch_source_t timer;
   timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(0, 0));
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC),
                             8 * NSEC_PER_SEC, NSEC_PER_SEC);
   dispatch_source_set_event_handler(timer, ^{
-    L("quadros: esquerdo=%ld direito=%ld", gFrames[0], gFrames[1]);
+    for (NSNumber* k in gLayers.allKeys)
+      L("camada #%@: %@ quadros", gLayers[k][@"index"], gLayers[k][@"frames"]);
     if (gSnapshotsLeft > 0) {
       gSnapshotsLeft--;
-      gSnapshotNow = 1;
+      gSnapshotNow = 1;  // cada camada tira a sua foto no proximo quadro do olho direito
       L("pedindo foto dos dois olhos");
     }
   });
