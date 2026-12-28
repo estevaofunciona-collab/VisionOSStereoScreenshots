@@ -296,9 +296,11 @@ int main(int argc, const char** argv) {
     while (gRunning) {
       AlvrEvent ev;
       memset(&ev, 0, sizeof ev);
+      ev.tag = 0xFF;  // eventos que o ALVR nao preenche (propriedades do SteamVR) ficam 0xFF
       if (alvr_poll_event(&ev, 100000000ull)) {
         switch (ev.tag) {
           case ALVR_CLIENT_CONNECTED:
+            if (gShm->active) break;
             Log(@"Quest CONECTADO");
             gShm->active = 1;
             atomic_store(&gForceIDR, true);
