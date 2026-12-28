@@ -1,0 +1,23 @@
+{
+  "session_settings": {
+    "video": {
+      "foveated_encoding": { "enabled": false },
+      "preferred_codec": { "variant": "H264" },
+      "transcoding_view_resolution": {
+        "variant": "Absolute",
+        "Absolute": { "width": 1440, "height": { "set": true, "content": 1536 } }
+      },
+      "emulated_headset_view_resolution": {
+        "variant": "Absolute",
+        "Absolute": { "width": 1440, "height": { "set": true, "content": 1536 } }
+      }
+    },
+    "audio": {
+      "game_audio": { "enabled": false },
+      "microphone": { "enabled": false }
+    },
+    "connection": {
+      "client_discovery": { "enabled": true, "content": { "auto_trust_clients": true } }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+quest3s/stream/alvr/
+quest3s/stream/config/
+quest3s/stream/vq_server
+quest3s/*.dylib
+quest3s/stream/*.dylib
+quest3s/relatorio/
