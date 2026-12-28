@@ -1,23 +1,56 @@
 {
   "session_settings": {
     "video": {
-      "foveated_encoding": { "enabled": false },
-      "preferred_codec": { "variant": "H264" },
+      "foveated_encoding": {
+        "enabled": false
+      },
+      "preferred_codec": {
+        "variant": "H264"
+      },
       "transcoding_view_resolution": {
         "variant": "Absolute",
-        "Absolute": { "width": 1440, "height": { "set": true, "content": 1536 } }
+        "Absolute": {
+          "width": 1440,
+          "height": {
+            "set": true,
+            "content": 1536
+          }
+        }
       },
       "emulated_headset_view_resolution": {
         "variant": "Absolute",
-        "Absolute": { "width": 1440, "height": { "set": true, "content": 1536 } }
+        "Absolute": {
+          "width": 1440,
+          "height": {
+            "set": true,
+            "content": 1536
+          }
+        }
       }
     },
     "audio": {
-      "game_audio": { "enabled": false },
-      "microphone": { "enabled": false }
+      "game_audio": {
+        "enabled": false
+      },
+      "microphone": {
+        "enabled": false
+      }
     },
     "connection": {
-      "client_discovery": { "enabled": true, "content": { "auto_trust_clients": true } }
+      "client_discovery": {
+        "enabled": true,
+        "content": {
+          "auto_trust_clients": true
+        }
+      },
+      "server_send_buffer_bytes": {
+        "variant": "Custom",
+        "Custom": 4000000
+      },
+      "server_recv_buffer_bytes": {
+        "variant": "Custom",
+        "Custom": 4000000
+      }
     }
   }
 }

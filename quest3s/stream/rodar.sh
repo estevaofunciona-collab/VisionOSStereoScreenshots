@@ -30,7 +30,9 @@ LIB="$HERE/alvr/target/debug/libalvr_server_core.dylib"
 
 echo "== 3/5 Compilando vq_server (Mac) e visionquest.dylib (simulador) =="
 mkdir -p config
-[ -f config/session.json ] || cp session.json config/session.json
+# configuracao sempre nova (o macOS nao aceita o buffer "Maximo" do ALVR)
+rm -f config/session.json config/session_old.json
+cp session.json config/session.json
 clang -fobjc-arc -fmodules -O2 -Wall -o vq_server vq_server.m \
   -L"$HERE/alvr/target/debug" -lalvr_server_core -Wl,-rpath,"$HERE/alvr/target/debug" \
   -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo
